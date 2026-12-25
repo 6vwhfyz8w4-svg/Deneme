@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Plaka Tanıma</title>
+<style>
+:root{--bg:#fff;--fg:#111;--line:#ccc;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--fg:#eee;--line:#444;color-scheme:dark}}
+body{font-family:-apple-system,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom)}
+#cam{position:relative;margin-top:12px}
+video{width:100%;display:block;background:#000;min-height:200px}
+#box{position:absolute;left:10%;width:80%;top:40%;height:20%;border:3px solid #fc0;box-sizing:border-box}
+#result{padding:14px;text-align:center;font-size:22px;font-weight:700;border:1px solid var(--line);margin:8px 0}
+button,input{font-size:16px;padding:10px;margin:4px 0;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px}
+input{width:100%;box-sizing:border-box}
+li{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)}
+ul{padding:0}
+</style>
+</head>
+<body>
+<div id="cam"><video id="video" playsinline muted></video><div id="box"></div></div>
+<button id="start">Kamerayı başlat</button>
+<div id="result">Plakayı sarı çerçeveye getir</div>
+
+<h3>Kayıtlı plakalar</h3>
+<input id="plate" placeholder="34 ABC 123" autocapitalize="characters" autocorrect="off">
+<button id="add">Plakayı kaydet</button>
+<ul id="plates"></ul>
+
+<h3>Tetik adresi (https)</h3>
+<input id="url" type="url" placeholder="https://..." autocapitalize="off">
+
+<h3>Kayıtlı girişler</h3><ul id="known"></ul>
+<h3>Kayıtsız uyarılar</h3><ul id="unknown"></ul>
+<button id="clear">Geçmişi temizle</button>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+let plates = load('plates', []), log = load('log', []);
+const seen = {}, hits = {};
+let audio, worker, running = false;
+
+const clean = t => t.toUpperCase().replace(/[^A-Z0-9]/g, '');
+const parse = t => {
+  const s = clean(t).replace(/^TR/, '');
+  return /^(0[1-9]|[1-7]\d|8[01])([A-Z]\d{4,5}|[A-Z]{2}\d{3,4}|[A-Z]{3}\d{2,3})$/.test(s) ? s : null;
+};
+
+function item(text, label, action) {
+  const li = document.createElement('li');
+  li.append(text);
+  if (label) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = action;
+    li.append(b);
+  }
+  return li;
+}
+function add(p) {
+  if (p && !plates.includes(p)) { plates.push(p); save('plates', plates); render(); }
+}
+function render() {
+  $('plates').replaceChildren(...plates.map(p => item(p, 'Sil', () => {
+    plates = plates.filter(x => x !== p); save('plates', plates); render();
+  })));
+  for (const [id, reg] of [['known', true], ['unknown', false]]) {
+    $(id).replaceChildren(...log.filter(e => e.reg === reg).slice(0, 30).map(e =>
+      item(`${e.p}  ${new Date(e.t).toLocaleString('tr-TR')}`,
+        !reg && !plates.includes(e.p) ? 'Kaydet' : null, () => add(e.p))));
+  }
+}
+
+function beep(freq, count) {
+  for (let i = 0; i < count; i++) {
+    const o = audio.createOscillator(), t = audio.currentTime + i * 0.3;
+    o.frequency.value = freq; o.connect(audio.destination);
+    o.start(t); o.stop(t + 0.2);
+  }
+}
+function show(text, color) {
+  Object.assign($('result').style, { background: color, color: '#fff' });
+  $('result').textContent = text;
+}
+async function detected(p) {
+  if (Date.now() - (seen[p] || 0) < 15000) return;
+  seen[p] = Date.now();
+  const reg = plates.includes(p);
+  log.unshift({ p, t: Date.now(), reg });
+  log = log.slice(0, 200); save('log', log); render();
+  if (!reg) { show(`${p}: UYARI, kayıtsız araç`, '#c00'); beep(400, 3); return; }
+  beep(1200, 1);
+  show(`${p}: kayıtlı araç`, '#080');
+  const u = $('url').value.trim();
+  if (!u.startsWith('https://')) { show(`${p}: kayıtlı, tetik adresi yok`, '#080'); return; }
+  try {
+    const url = new URL(u);
+    url.searchParams.set('plate', p);
+    await fetch(url, { mode: 'no-cors' });
+    show(`${p}: kayıtlı, tetik isteği gönderildi`, '#080');
+  } catch { show(`${p}: kayıtlı, tetik GÖNDERİLEMEDİ`, '#a60'); }
+}
+
+const canvas = document.createElement('canvas');
+async function scan() {
+  if (!running) return;
+  const v = $('video');
+  if (v.videoWidth && !document.hidden) {
+    canvas.width = 900;
+    canvas.height = Math.round(900 * (v.videoHeight * 0.2) / (v.videoWidth * 0.8));
+    const c = canvas.getContext('2d');
+    c.filter = 'grayscale(1) contrast(1.5)';
+    c.drawImage(v, v.videoWidth * 0.1, v.videoHeight * 0.4, v.videoWidth * 0.8, v.videoHeight * 0.2,
+      0, 0, canvas.width, canvas.height);
+    try {
+      const { data } = await worker.recognize(canvas);
+      const p = parse(data.text);
+      if (p) {
+        // Aynı okuma 4 saniye içinde iki kez gelmeli
+        if (Date.now() - (hits[p] || 0) < 4000) await detected(p);
+        hits[p] = Date.now();
+      }
+    } catch {}
+  }
+  setTimeout(scan, 300);
+}
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume();
+  try {
+    $('video').srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1920 } } });
+    await $('video').play();
+    show('Okuyucu yükleniyor...', '#555');
+    worker = await Tesseract.createWorker('eng');
+    await worker.setParameters({
+      tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPRSTUVYZ0123456789', tessedit_pageseg_mode: '7' });
+    running = true;
+    show('Plakayı sarı çerçeveye getir', '#555');
+    scan();
+  } catch (e) {
+    show('Başlatılamadı. Kamera iznini ve interneti kontrol et.', '#c00');
+    $('start').disabled = false;
+  }
+};
+$('add').onclick = () => {
+  const p = parse($('plate').value);
+  if (!p) { alert('Geçerli bir plaka yaz'); return; }
+  add(p); $('plate').value = '';
+};
+$('clear').onclick = () => { log = []; save('log', log); render(); };
+$('url').value = load('url', '');
+$('url').onchange = () => save('url', $('url').value.trim());
+render();
+</script>
+</body>
+</html>
